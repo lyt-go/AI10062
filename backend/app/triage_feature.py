@@ -1,5 +1,4 @@
-"""Local TF-IDF nearest-example classifier with abstention and reviewed examples."""
-
+"""Local TF-IDF 摘要生成器 with abstention and reviewed examples for AI10062."""
 from collections import Counter
 from contextlib import closing
 from math import log, sqrt
@@ -11,47 +10,55 @@ import sqlite3
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-router = APIRouter(prefix="/api/triage", tags=["反馈分拣"])
+router = APIRouter(prefix="/api/summarize", tags=["摘要生成器"])
 SAMPLES = {
-    "播放体验": [
-        "视频播放时画面卡顿没有声音",
-        "暂停后重新播放音频会断断续续",
-        "调整播放速度以后字幕不同步",
-        "播放器一直缓冲，进度条无法拖动",
+    "会议纪要": [
+        "今天讨论了Q4产品路线图确定了三个优先级项目",
+        "研发部周会纪要本周完成了登录模块重构",
+        "项目复盘会议讨论了线上故障根因和改进措施",
+        "季度规划会议确定了下半年的OKR目标和关键成果"
     ],
-    "账户登录": [
-        "换了手机号以后登录收不到验证码",
-        "账户登录提示验证码过期",
-        "找回密码后账号无法登录",
-        "登录页面验证身份后又跳回登录页",
+    "研究报告": [
+        "本报告分析了人工智能在医疗领域的应用趋势",
+        "市场调研显示用户对隐私保护的关注度持续上升",
+        "行业白皮书指出云计算市场规模将在2027年突破万亿",
+        "技术评估报告对比了五种主流数据库的性能指标"
     ],
-    "内容检索": [
-        "搜索关键词没有对应结果",
-        "搜索结果翻页后重复出现",
-        "筛选日期以后找不到文章",
-        "检索内容时建议词和标题不匹配",
+    "合同摘要": [
+        "甲乙双方就软件开发服务达成以下协议主要内容包括交付周期",
+        "本采购合同规定了供应商的质量保证责任和验收标准",
+        "租赁合同约定了租金支付方式和违约责任条款",
+        "合作协议明确了双方知识产权的归属和使用限制"
     ],
+    "新闻简报": [
+        "今日股市收盘三大指数全面上涨成交额突破万亿",
+        "科技部发布新一代人工智能发展规划纲要",
+        "国际奥委会宣布2036年奥运会举办城市",
+        "气象台发布台风红色预警预计明晚登陆"
+    ],
+    "技术文档": [
+        "本API文档描述了用户认证模块的接口规范",
+        "部署手册详细说明了在Kubernetes集群中的配置步骤",
+        "数据库迁移指南提供了从MySQL到PostgreSQL的完整流程",
+        "架构设计文档阐述了微服务间的通信机制和容错策略"
+    ]
 }
-
 
 class Input(BaseModel):
     text: str = Field(min_length=2, max_length=1500, pattern=r"\S")
 
-
 class Review(BaseModel):
     label: str
 
-
 def connect():
-    path = Path(os.environ.get("TRIAGE_DB", "runtime/triage.sqlite3"))
+    path = Path(os.environ.get("SUMMARIZE_DB", "runtime/summarize.sqlite3"))
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path, timeout=10)
     db.row_factory = sqlite3.Row
     db.execute(
-        "CREATE TABLE IF NOT EXISTS feedback (id INTEGER PRIMARY KEY, text TEXT NOT NULL, suggested TEXT, score REAL, example TEXT, reviewed TEXT)"
+        "CREATE TABLE IF NOT EXISTS records (id INTEGER PRIMARY KEY, text TEXT NOT NULL, suggested TEXT, score REAL, example TEXT, reviewed TEXT)"
     )
     return db
-
 
 def tokens(text):
     chunks = re.findall(r"[\u3400-\u9fff]+|[a-z0-9]+", text.lower())
@@ -64,7 +71,6 @@ def tokens(text):
             else [chunk[i : i + 2] for i in range(len(chunk) - 1)]
         )
     )
-
 
 def classify(text, examples):
     documents = [tokens(sample) for _, sample in examples]
@@ -92,7 +98,6 @@ def classify(text, examples):
     certain = score >= 0.18 and score - runner_up >= 0.055
     return (best if certain else None, round(score, 4), sample if score else None)
 
-
 @router.post("/predict")
 def predict(item: Input):
     text = item.text.strip()
@@ -100,15 +105,14 @@ def predict(item: Input):
         raise HTTPException(422, "请至少输入两个字符")
     with closing(connect()) as db, db:
         base = [(k, s) for k, samples in SAMPLES.items() for s in samples]
-        # A reviewed correction takes precedence over an older label for identical text.
         corpus = {sample: label for label, sample in base}
         for row in db.execute(
-            "SELECT text,reviewed FROM feedback WHERE reviewed IS NOT NULL ORDER BY id"
+            "SELECT text,reviewed FROM records WHERE reviewed IS NOT NULL ORDER BY id"
         ):
             corpus[row["text"]] = row["reviewed"]
         label, score, source = classify(text, [(k, s) for s, k in corpus.items()])
         cursor = db.execute(
-            "INSERT INTO feedback(text,suggested,score,example) VALUES(?,?,?,?)",
+            "INSERT INTO records(text,suggested,score,example) VALUES(?,?,?,?)",
             (text, label, score, source),
         )
         return dict(
@@ -120,7 +124,6 @@ def predict(item: Input):
             reviewed=None,
         )
 
-
 @router.get("/recent")
 def recent():
     with closing(connect()) as db:
@@ -128,18 +131,17 @@ def recent():
             "labels": list(SAMPLES),
             "items": [
                 dict(r)
-                for r in db.execute("SELECT * FROM feedback ORDER BY id DESC LIMIT 25")
+                for r in db.execute("SELECT * FROM records ORDER BY id DESC LIMIT 25")
             ],
         }
-
 
 @router.post("/{item_id}/review")
 def review(item_id: int, item: Review):
     if item.label not in SAMPLES:
-        raise HTTPException(422, "未知主题")
+        raise HTTPException(422, "未知标签")
     with closing(connect()) as db, db:
         if not db.execute(
-            "UPDATE feedback SET reviewed=? WHERE id=?", (item.label, item_id)
+            "UPDATE records SET reviewed=? WHERE id=?", (item.label, item_id)
         ).rowcount:
-            raise HTTPException(404, "反馈不存在")
+            raise HTTPException(404, "记录不存在")
         return dict(id=item_id, reviewed=item.label)
